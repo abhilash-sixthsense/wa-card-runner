@@ -82,14 +82,113 @@ function releaseLock() {
   }
 }
 
+function normalizeId(rawId) {
+  if (!rawId) return '';
+  const str = String(rawId).trim();
+  const [userPart, serverPart] = str.split('@');
+  const cleanUser = (userPart || '').split(':')[0];
+  if (serverPart === 'lid') return `${cleanUser}@lid`;
+  if (serverPart === 'g.us') return `${cleanUser}@g.us`;
+  if (serverPart === 'c.us' || serverPart === 's.whatsapp.net') return `${cleanUser}@c.us`;
+  const digits = str.replace(/\D/g, '');
+  return digits ? `${digits}@c.us` : str;
+}
+
+function extractPhoneDigits(idOrPhone) {
+  if (!idOrPhone) return '';
+  const str = String(idOrPhone);
+  if (str.endsWith('@lid')) return '';
+  const user = str.split('@')[0].split(':')[0];
+  return user.replace(/\D/g, '');
+}
+
+function getTargetAliases(item, resolvedId) {
+  const aliases = new Set();
+  const candidates = [
+    item?.id,
+    resolvedId,
+    item?.phone ? `${String(item.phone).replace(/\D/g, '')}@c.us` : '',
+  ];
+
+  for (const c of candidates) {
+    const norm = normalizeId(c);
+    if (norm) aliases.add(norm);
+    const digits = extractPhoneDigits(norm);
+    if (digits) aliases.add(`phone:${digits}`);
+  }
+  return Array.from(aliases);
+}
+
 function loadState() {
   if (!fs.existsSync(STATE_FILE)) {
     logDbg('STATE', 'No state.json found; starting fresh');
-    return { updatedAt: null, targets: {} };
+    return { updatedAt: null, targets: {}, aliases: {} };
   }
   const parsed = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
-  logDbg('STATE', `Loaded ${Object.keys(parsed.targets || {}).length} targets from state.json`);
+  parsed.targets = parsed.targets || {};
+  parsed.aliases = parsed.aliases || {};
+
+  // Backfill aliases from existing target records and migrate legacy keys
+  const migratedTargets = {};
+  for (const [rawKey, rec] of Object.entries(parsed.targets)) {
+    const canonKey = normalizeId(rawKey) || rawKey;
+    const existing = migratedTargets[canonKey];
+    const merged = existing ? mergeTargetRecords(existing, rec) : { ...rec };
+    merged.aliases = Array.from(new Set([...(merged.aliases || []), rawKey, canonKey]));
+    migratedTargets[canonKey] = merged;
+
+    for (const alias of merged.aliases) {
+      if (alias) parsed.aliases[alias] = canonKey;
+    }
+    if (merged.resolvedId) {
+      const normResolved = normalizeId(merged.resolvedId);
+      if (normResolved) {
+        parsed.aliases[normResolved] = canonKey;
+        if (!merged.aliases.includes(normResolved)) merged.aliases.push(normResolved);
+      }
+    }
+    const digits = extractPhoneDigits(canonKey);
+    if (digits) parsed.aliases[`phone:${digits}`] = canonKey;
+  }
+
+  parsed.targets = migratedTargets;
+  logDbg('STATE', `Loaded ${Object.keys(parsed.targets).length} canonical targets from state.json`);
   return parsed;
+}
+
+function mergeTargetRecords(a, b) {
+  const rank = { sent: 3, skipped: 2, failed: 1, pending: 0 };
+  const primary = (rank[b.status] || 0) > (rank[a.status] || 0) ? b : a;
+  const secondary = primary === a ? b : a;
+  return {
+    ...secondary,
+    ...primary,
+    attempts: Math.max(a.attempts || 0, b.attempts || 0),
+    sentAt: primary.sentAt || secondary.sentAt || null,
+    lastMsgId: primary.lastMsgId || secondary.lastMsgId || null,
+    resolvedId: primary.resolvedId || secondary.resolvedId || null,
+    aliases: Array.from(new Set([...(a.aliases || []), ...(b.aliases || [])])),
+  };
+}
+
+function findCanonicalKey(state, aliases) {
+  for (const alias of aliases) {
+    const key = state.aliases[alias];
+    if (key && state.targets[key]) return key;
+  }
+  for (const alias of aliases) {
+    if (state.targets[alias]) return alias;
+  }
+  return null;
+}
+
+function registerAliases(state, canonKey, aliases) {
+  const rec = state.targets[canonKey];
+  if (!rec) return;
+  rec.aliases = Array.from(new Set([...(rec.aliases || []), ...aliases]));
+  for (const alias of rec.aliases) {
+    state.aliases[alias] = canonKey;
+  }
 }
 
 function isPermanentError(err) {
@@ -109,8 +208,11 @@ function isActiveGroup(chat, meWid) {
   const meta = chat.groupMetadata || {};
   if (meta.left || meta.announce) return false;
   if (Array.isArray(meta.participants) && meta.participants.length > 0 && meWid) {
+    const meDigits = extractPhoneDigits(meWid);
     const inside = meta.participants.some(
-      (p) => p.id?._serialized === meWid || p.id?.user === meWid.split('@')[0]
+      (p) =>
+        normalizeId(p.id?._serialized) === normalizeId(meWid) ||
+        (meDigits && extractPhoneDigits(p.id?._serialized) === meDigits)
     );
     if (!inside) return false;
   }
@@ -132,7 +234,7 @@ function buildClient(clientId) {
 }
 
 async function resolveTargetId(client, clientId, rawId, fallbackChat) {
-  const digits = String(rawId || '').replace(/\D/g, '');
+  const digits = extractPhoneDigits(rawId);
   let numberId = null;
 
   if (digits) {
@@ -145,12 +247,39 @@ async function resolveTargetId(client, clientId, rawId, fallbackChat) {
   }
 
   if (numberId && numberId._serialized) {
-    return { target: numberId._serialized, resolvedId: numberId._serialized, source: 'getNumberId' };
+    const norm = normalizeId(numberId._serialized);
+    return { target: norm, resolvedId: norm, source: 'getNumberId' };
   }
   if (fallbackChat && fallbackChat.id && fallbackChat.id._serialized) {
-    return { target: fallbackChat, resolvedId: fallbackChat.id._serialized, source: 'chatObj' };
+    const norm = normalizeId(fallbackChat.id._serialized);
+    return { target: fallbackChat, resolvedId: norm, source: 'chatObj' };
   }
-  return { target: rawId, resolvedId: rawId, source: 'rawFallback' };
+  const norm = normalizeId(rawId);
+  return { target: norm, resolvedId: norm, source: 'rawFallback' };
+}
+
+async function hasRecentDuplicateInChat(client, clientId, target, caption) {
+  try {
+    const chatId = typeof target === 'string' ? target : target?.id?._serialized;
+    if (!chatId) return false;
+    const chat = await client.getChatById(chatId);
+    const messages = await chat.fetchMessages({ limit: 5 });
+    const recentCutoff = Date.now() - 24 * 60 * 60 * 1000;
+    const dup = messages.find(
+      (m) =>
+        m.fromMe &&
+        m.hasMedia &&
+        (m.timestamp || 0) * 1000 >= recentCutoff &&
+        (m.caption || '').trim() === caption.trim()
+    );
+    if (dup) {
+      logDbg(clientId, `Found recent matching outbound media in ${chatId}`, { id: dup.id?._serialized });
+      return true;
+    }
+  } catch (e) {
+    logDbg(clientId, `fetchMessages dedup check failed`, e.message);
+  }
+  return false;
 }
 
 async function sendMediaAndWaitAck(client, clientId, target, media, caption, timeoutMs = ACK_WAIT_MS) {
@@ -242,6 +371,7 @@ async function runWithSession(clientId, state, media) {
     client.on('ready', async () => {
       try {
         const meWid = client.info?.wid?._serialized;
+        const meDigits = extractPhoneDigits(meWid);
         logDbg(clientId, 'ready', {
           wid: meWid,
           lid: client.info?.lid?._serialized,
@@ -251,32 +381,41 @@ async function runWithSession(clientId, state, media) {
         const [contacts, chats] = await Promise.all([client.getContacts(), client.getChats()]);
         logDbg(clientId, `Fetched ${contacts.length} contacts and ${chats.length} chats`);
 
-        // Strictly saved phonebook contacts on WhatsApp (no unsaved/random DMs)
         const savedContacts = contacts.filter(
           (c) => c.isUser && c.isWAContact && c.isMyContact && !c.isMe && c.id?._serialized
         );
-        const savedContactIds = new Set(savedContacts.map((c) => c.id._serialized));
 
-        const chatById = new Map();
+        const chatByNormId = new Map();
         const groups = [];
 
         for (const chat of chats) {
-          const id = chat.id._serialized;
-          chatById.set(id, chat);
+          const normId = normalizeId(chat.id._serialized);
+          chatByNormId.set(normId, chat);
           if (chat.isGroup && INCLUDE_GROUPS && isActiveGroup(chat, meWid)) {
-            groups.push({ id, kind: 'GROUP', name: chat.name || id, chat });
+            groups.push({ id: normId, kind: 'GROUP', name: chat.name || normId, chat });
           }
         }
 
         const directTargets = [];
+        const seenDirectKeys = new Set();
+
         if (INCLUDE_DIRECT) {
           for (const c of savedContacts) {
-            const id = c.id._serialized;
-            const chat = chatById.get(id) || null;
+            const normId = normalizeId(c.id._serialized);
+            const digits = c.number ? String(c.number).replace(/\D/g, '') : extractPhoneDigits(normId);
+            const dedupKey = digits ? `phone:${digits}` : normId;
+            if (seenDirectKeys.has(dedupKey)) {
+              logDbg(clientId, `Skipping duplicate contact in discovery: ${normId}`);
+              continue;
+            }
+            seenDirectKeys.add(dedupKey);
+
+            const chat = chatByNormId.get(normId) || null;
             directTargets.push({
-              id,
+              id: normId,
+              phone: digits || '',
               kind: chat ? 'DM' : 'CONTACT',
-              name: c.name || c.pushname || c.number || id,
+              name: c.name || c.pushname || c.number || normId,
               chat,
             });
           }
@@ -298,16 +437,24 @@ async function runWithSession(clientId, state, media) {
         });
 
         for (const item of allTargets) {
-          if (!state.targets[item.id]) {
-            state.targets[item.id] = {
+          const aliases = getTargetAliases(item, item.id);
+          let canonKey = findCanonicalKey(state, aliases);
+          if (!canonKey) {
+            canonKey = item.id;
+            state.targets[canonKey] = {
               kind: item.kind,
               name: item.name,
               status: 'pending',
               attempts: 0,
               lastError: null,
               sentAt: null,
+              resolvedId: null,
+              lastMsgId: null,
+              aliases: [],
             };
           }
+          item.canonKey = canonKey;
+          registerAliases(state, canonKey, aliases);
         }
         state.updatedAt = ts();
         writeAtomic(STATE_FILE, state);
@@ -319,22 +466,26 @@ async function runWithSession(clientId, state, media) {
             return finish(null, { completed: true });
           }
 
-          if (meWid && meWid.startsWith(TEST_CONTACT_RAW)) {
+          if (meDigits && meDigits === TEST_CONTACT_RAW) {
             console.warn('NOTE: TEST_CONTACT matches your own logged-in account (self-chat / Message Yourself).');
           }
 
-          const existing = allTargets.find(
-            (t) => t.id === TEST_CONTACT_ID || t.id.startsWith(`${TEST_CONTACT_RAW}@`)
-          );
-          if (!savedContactIds.has(TEST_CONTACT_ID) && !(meWid && meWid.startsWith(TEST_CONTACT_RAW))) {
-            console.warn(`NOTE: ${TEST_CONTACT_ID} is not in savedContactIds; sending anyway for DRY_RUN test.`);
+          const testAliases = [`${TEST_CONTACT_RAW}@c.us`, `phone:${TEST_CONTACT_RAW}`];
+          const existingKey = findCanonicalKey(state, testAliases);
+          const existingRec = existingKey ? state.targets[existingKey] : null;
+          if (existingRec && existingRec.status === 'sent' && existingRec.dryRunSentAt) {
+            console.warn(`DRY_RUN guard: already sent test image to ${TEST_CONTACT_ID} at ${existingRec.dryRunSentAt}.`);
+            return finish(null, { completed: true });
           }
 
+          const existingItem = allTargets.find(
+            (t) => t.phone === TEST_CONTACT_RAW || t.id === TEST_CONTACT_ID
+          );
           const resolved = await resolveTargetId(
             client,
             clientId,
             TEST_CONTACT_ID,
-            existing ? existing.chat : null
+            existingItem ? existingItem.chat : null
           );
           const { sentMsg, finalAck } = await sendMediaAndWaitAck(
             client,
@@ -344,16 +495,27 @@ async function runWithSession(clientId, state, media) {
             CAPTION
           );
 
+          const dryKey = existingKey || TEST_CONTACT_ID;
+          state.targets[dryKey] = {
+            ...(state.targets[dryKey] || { kind: 'TEST', name: TEST_CONTACT_ID, status: 'pending', attempts: 0 }),
+            dryRunSentAt: ts(),
+            lastMsgId: sentMsg?.id?._serialized || null,
+          };
+          registerAliases(state, dryKey, [...testAliases, resolved.resolvedId]);
+          state.updatedAt = ts();
+          writeAtomic(STATE_FILE, state);
+
           console.log(
-            `Test image sent to ${resolved.resolvedId} (ack=${finalAck ?? 'timeout'}, id=${sentMsg?.id?._serialized || 'n/a'}, not marked in state.json).`
+            `Test image sent to ${resolved.resolvedId} (ack=${finalAck ?? 'timeout'}, id=${sentMsg?.id?._serialized || 'n/a'}).`
           );
           return finish(null, { completed: true });
         }
 
-        const queue = allTargets.filter((d) => {
-          const rec = state.targets[d.id];
+        const queue = allTargets.filter((item) => {
+          const rec = state.targets[item.canonKey];
+          if (!rec) return false;
           if (rec.status === 'sent' || rec.status === 'skipped') return false;
-          return rec.attempts < MAX_ATTEMPTS;
+          return (rec.attempts || 0) < MAX_ATTEMPTS;
         });
 
         console.log(`\nQueue to send: ${queue.length}`);
@@ -361,16 +523,56 @@ async function runWithSession(clientId, state, media) {
 
         for (let i = 0; i < queue.length; i++) {
           const item = queue[i];
-          const rec = state.targets[item.id];
+          const rec = state.targets[item.canonKey];
+
+          // Re-check before sending in case an earlier alias was marked sent
+          if (rec.status === 'sent' || rec.status === 'skipped') {
+            logDbg(clientId, `Skipping already-${rec.status} target ${item.name}`);
+            continue;
+          }
+
           let delivered = false;
 
-          while (rec.attempts < MAX_ATTEMPTS && !delivered) {
-            rec.attempts += 1;
-            try {
-              const resolved = item.kind === 'GROUP'
-                ? { target: item.chat || item.id, resolvedId: item.id, source: 'group' }
-                : await resolveTargetId(client, clientId, item.id, item.chat);
+          while ((rec.attempts || 0) < MAX_ATTEMPTS && !delivered) {
+            const resolved = item.kind === 'GROUP'
+              ? { target: item.chat || item.id, resolvedId: item.id, source: 'group' }
+              : await resolveTargetId(client, clientId, item.id, item.chat);
 
+            const resolvedAliases = getTargetAliases(item, resolved.resolvedId);
+            const resolvedCanonKey = findCanonicalKey(state, resolvedAliases);
+            if (resolvedCanonKey && resolvedCanonKey !== item.canonKey) {
+              const resolvedRec = state.targets[resolvedCanonKey];
+              if (resolvedRec && (resolvedRec.status === 'sent' || resolvedRec.status === 'skipped')) {
+                registerAliases(state, resolvedCanonKey, resolvedAliases);
+                state.targets[item.canonKey] = mergeTargetRecords(rec, resolvedRec);
+                registerAliases(state, item.canonKey, resolvedAliases);
+                console.log(`(${i + 1}/${queue.length}) DEDUP-SKIP ${item.name} (already ${resolvedRec.status} as ${resolvedCanonKey})`);
+                delivered = true;
+                break;
+              }
+            }
+
+            registerAliases(state, item.canonKey, resolvedAliases);
+
+            // Best-effort chat check before retry attempts to avoid duplicate sends after transient errors
+            if ((rec.attempts || 0) > 0 && await hasRecentDuplicateInChat(client, clientId, resolved.target, CAPTION)) {
+              rec.status = 'sent';
+              rec.sentAt = ts();
+              rec.lastError = null;
+              rec.resolvedId = resolved.resolvedId;
+              delivered = true;
+              sentInSession += 1;
+              console.log(`(${i + 1}/${queue.length}) DEDUP-CONFIRMED [${item.kind}] ${item.name}`);
+              break;
+            }
+
+            rec.attempts = (rec.attempts || 0) + 1;
+            rec.lastAttemptAt = ts();
+            rec.resolvedId = resolved.resolvedId;
+            state.updatedAt = ts();
+            writeAtomic(STATE_FILE, state);
+
+            try {
               logDbg(clientId, `Sending (${i + 1}/${queue.length}) to ${resolved.resolvedId} via ${resolved.source}`);
               const { sentMsg, finalAck } = await sendMediaAndWaitAck(
                 client,
@@ -385,6 +587,10 @@ async function runWithSession(clientId, state, media) {
               rec.lastError = null;
               rec.lastAck = finalAck;
               rec.lastMsgId = sentMsg?.id?._serialized || null;
+              registerAliases(state, item.canonKey, [
+                ...resolvedAliases,
+                normalizeId(sentMsg?.to),
+              ].filter(Boolean));
               delivered = true;
               sentInSession += 1;
               console.log(`(${i + 1}/${queue.length}) SENT [${item.kind}] ${item.name} (ack=${finalAck ?? 'timeout'})`);
