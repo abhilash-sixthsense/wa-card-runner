@@ -26,6 +26,8 @@ const MAX_ATTEMPTS = 3;
 const BASE_RETRY_MS = 5000;
 const MIN_DELAY_SEC = 15;
 const MAX_DELAY_SEC = 40;
+const BATCH_SIZE = Number(process.env.BATCH_SIZE || 10);
+const BATCH_PAUSE_MS = Number(process.env.BATCH_PAUSE_MIN || 10) * 60 * 1000;
 const STALE_LOCK_MS = 6 * 60 * 60 * 1000;
 const ACK_WAIT_MS = Number(process.env.ACK_WAIT_MS || 15000);
 // ----------------
@@ -191,9 +193,7 @@ async function sendMediaAndWaitAck(client, clientId, target, media, caption, tim
       finalAck = await ackPromise;
     }
 
-    // Small buffer so WhatsApp Web flushes media chunks before any teardown
     await sleep(2000);
-
     return { sentMsg, finalAck };
   } finally {
     client.removeListener('message_ack', ackListener);
@@ -251,40 +251,44 @@ async function runWithSession(clientId, state, media) {
         const [contacts, chats] = await Promise.all([client.getContacts(), client.getChats()]);
         logDbg(clientId, `Fetched ${contacts.length} contacts and ${chats.length} chats`);
 
+        // Strictly saved phonebook contacts on WhatsApp (no unsaved/random DMs)
+        const savedContacts = contacts.filter(
+          (c) => c.isUser && c.isWAContact && c.isMyContact && !c.isMe && c.id?._serialized
+        );
+        const savedContactIds = new Set(savedContacts.map((c) => c.id._serialized));
+
+        const chatById = new Map();
         const groups = [];
-        const dmMap = new Map();
 
         for (const chat of chats) {
           const id = chat.id._serialized;
+          chatById.set(id, chat);
           if (chat.isGroup && INCLUDE_GROUPS && isActiveGroup(chat, meWid)) {
             groups.push({ id, kind: 'GROUP', name: chat.name || id, chat });
-          } else if (!chat.isGroup && INCLUDE_DIRECT && chat.id.server === 'c.us') {
-            dmMap.set(id, { id, kind: 'DM', name: chat.name || id, chat });
           }
         }
 
+        const directTargets = [];
         if (INCLUDE_DIRECT) {
-          for (const c of contacts) {
-            const id = c.id?._serialized;
-            if (c.isUser && c.isWAContact && !c.isMe && id && !dmMap.has(id)) {
-              dmMap.set(id, {
-                id,
-                kind: 'CONTACT',
-                name: c.name || c.pushname || c.number || id,
-                chat: null,
-              });
-            }
+          for (const c of savedContacts) {
+            const id = c.id._serialized;
+            const chat = chatById.get(id) || null;
+            directTargets.push({
+              id,
+              kind: chat ? 'DM' : 'CONTACT',
+              name: c.name || c.pushname || c.number || id,
+              chat,
+            });
           }
         }
 
-        const directTargets = [...dmMap.values()];
         const allTargets = [...directTargets, ...groups];
 
         console.log(`\n=== [${clientId}] Discovered ===`);
-        console.log(`WhatsApp contacts/DMs: ${directTargets.length}`);
+        console.log(`Saved WhatsApp contacts: ${directTargets.length}`);
         directTargets.forEach((t, i) => console.log(`  DM ${i + 1}. ${t.name} (${t.id})`));
 
-        console.log(`Active groups: ${groups.length}`);
+        console.log(`Active groups (group chat only, no member fan-out): ${groups.length}`);
         groups.forEach((g, i) => console.log(`  GRP ${i + 1}. ${g.name} (${g.id})`));
 
         writeAtomic(TARGETS_FILE, {
@@ -322,19 +326,16 @@ async function runWithSession(clientId, state, media) {
           const existing = allTargets.find(
             (t) => t.id === TEST_CONTACT_ID || t.id.startsWith(`${TEST_CONTACT_RAW}@`)
           );
+          if (!savedContactIds.has(TEST_CONTACT_ID) && !(meWid && meWid.startsWith(TEST_CONTACT_RAW))) {
+            console.warn(`NOTE: ${TEST_CONTACT_ID} is not in savedContactIds; sending anyway for DRY_RUN test.`);
+          }
+
           const resolved = await resolveTargetId(
             client,
             clientId,
             TEST_CONTACT_ID,
             existing ? existing.chat : null
           );
-          logDbg(clientId, 'DRY_RUN resolved target', {
-            raw: TEST_CONTACT_ID,
-            foundInDiscovered: Boolean(existing),
-            resolvedId: resolved.resolvedId,
-            source: resolved.source,
-          });
-
           const { sentMsg, finalAck } = await sendMediaAndWaitAck(
             client,
             clientId,
@@ -356,6 +357,7 @@ async function runWithSession(clientId, state, media) {
         });
 
         console.log(`\nQueue to send: ${queue.length}`);
+        let sentInSession = 0;
 
         for (let i = 0; i < queue.length; i++) {
           const item = queue[i];
@@ -384,6 +386,7 @@ async function runWithSession(clientId, state, media) {
               rec.lastAck = finalAck;
               rec.lastMsgId = sentMsg?.id?._serialized || null;
               delivered = true;
+              sentInSession += 1;
               console.log(`(${i + 1}/${queue.length}) SENT [${item.kind}] ${item.name} (ack=${finalAck ?? 'timeout'})`);
             } catch (err) {
               rec.lastError = err.message;
@@ -403,9 +406,15 @@ async function runWithSession(clientId, state, media) {
           }
 
           if (i < queue.length - 1) {
-            const waitSec = randInt(MIN_DELAY_SEC, MAX_DELAY_SEC);
-            console.log(`   Sleeping ${waitSec}s...`);
-            await sleep(waitSec * 1000);
+            if (BATCH_SIZE > 0 && sentInSession > 0 && sentInSession % BATCH_SIZE === 0) {
+              const mins = (BATCH_PAUSE_MS / 60000).toFixed(1);
+              console.log(`   Batch of ${BATCH_SIZE} sent — taking a ${mins} min break...`);
+              await sleep(BATCH_PAUSE_MS);
+            } else {
+              const waitSec = randInt(MIN_DELAY_SEC, MAX_DELAY_SEC);
+              console.log(`   Sleeping ${waitSec}s...`);
+              await sleep(waitSec * 1000);
+            }
           }
         }
 
@@ -437,6 +446,8 @@ async function runWithSession(clientId, state, media) {
     DRY_RUN,
     TEST_CONTACT_RAW,
     TEST_CONTACT_ID,
+    BATCH_SIZE,
+    BATCH_PAUSE_MS,
     ACK_WAIT_MS,
   });
 
