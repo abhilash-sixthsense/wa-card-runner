@@ -1,0 +1,8 @@
+wwebjs_session/
+node_modules/
+.wwebjs_cache/
+.send.lock
+state.json
+targets.json
+.env
+*.png
